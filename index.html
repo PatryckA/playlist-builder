@@ -409,6 +409,7 @@
     <div class="step active" id="tab-export" onclick="switchTab('export')">① Export</div>
     <div class="step" id="tab-import" onclick="switchTab('import')">② Import</div>
     <div class="step" id="tab-reorder" onclick="switchTab('reorder')">③ Reorder</div>
+    <div class="step" id="tab-list" onclick="switchTab('list')">④ From list</div>
   </div>
 
   <!-- ── EXPORT TAB ── -->
@@ -558,6 +559,30 @@
     </div>
   </div>
 
+  <!-- ── FROM LIST TAB ── -->
+  <div id="panel-list" style="display:none;">
+    <div class="card">
+      <div class="card-title">Make a playlist from a song list</div>
+      <div class="instruction">
+        Paste one song per line as <strong>Title, Artist</strong> (copy the Title and Artist columns straight from your spreadsheet, tab separated also works). The app searches Spotify for each song, keeps your order, and shows you what it matched before anything is created.
+      </div>
+      <label>Playlist name</label>
+      <input type="text" id="fl-name" placeholder="e.g. Sunday Smooth 13-12-26">
+      <label>Songs</label>
+      <textarea id="fl-text" style="min-height:180px;" placeholder="Don't Turn Your Heater Down, Tommy Castro&#10;Absolutely Positively, Anastacia"></textarea>
+      <button class="btn btn-accent" id="fl-search-btn" onclick="doListSearch()">Find songs on Spotify</button>
+      <div class="status" id="fl-status"></div>
+    </div>
+
+    <div class="card" id="fl-result-card" style="display:none;">
+      <div class="card-title">Review matches</div>
+      <p style="font-size:13px;color:var(--muted);margin-bottom:10px;">Untick anything that looks wrong. Unmatched songs are skipped.</p>
+      <div class="track-list" id="fl-matches"></div>
+      <button class="btn btn-accent" id="fl-create-btn" onclick="doListCreate()" style="margin-top:14px;">Create Playlist in Spotify</button>
+      <div class="status" id="fl-create-status"></div>
+    </div>
+  </div>
+
 </div>
 
 <!-- ══ RESULT ══ -->
@@ -695,7 +720,9 @@ function switchTab(tab) {
   document.getElementById('panel-reorder').style.display = tab==='reorder' ? 'block' : 'none';
   document.getElementById('tab-export').className = 'step' + (tab==='export' ? ' active' : ' done');
   document.getElementById('tab-import').className = 'step' + (tab==='import' ? ' active' : '');
+  document.getElementById('panel-list').style.display = tab==='list' ? 'block' : 'none';
   document.getElementById('tab-reorder').className = 'step' + (tab==='reorder' ? ' active' : '');
+  document.getElementById('tab-list').className = 'step' + (tab==='list' ? ' active' : '');
   if (tab==='reorder' && !roLoaded) loadReorderPlaylists();
 }
 
@@ -1388,10 +1415,150 @@ async function doReorderImport() {
   }
 }
 
+
+// ══════════════════════════════════════════════════════
+// FROM LIST: search Spotify for pasted songs, then create a playlist
+// ══════════════════════════════════════════════════════
+let flMatches = [];
+
+function parseSongLines(text) {
+  const out = [];
+  for (let line of text.split(/\r?\n/)) {
+    line = line.trim();
+    if (!line) continue;
+    let parts;
+    if (line.includes('\t')) parts = line.split('\t');
+    else if (line.includes(' - ') && !line.includes(',')) parts = line.split(' - ');
+    else {
+      // split on the LAST comma so titles that contain commas still work
+      const i = line.lastIndexOf(',');
+      parts = i > 0 ? [line.slice(0,i), line.slice(i+1)] : [line, ''];
+    }
+    const title  = (parts[0]||'').replace(/^"|"$/g,'').trim();
+    const artist = (parts[1]||'').replace(/^"|"$/g,'').trim();
+    if (title && !/^title$/i.test(title)) out.push({ title, artist });
+  }
+  return out;
+}
+
+function cleanForSearch(s) {
+  return s.replace(/\s*\(feat\.?[^)]*\)/ig,'')
+          .replace(/\s+(ft\.?|feat\.?)\s.*$/i,'')
+          .replace(/\s*-\s*(Remastered.*|Edit|\(Edit\))$/i,'')
+          .replace(/\s*\(Edit\)/i,'')
+          .replace(/[\u2018\u2019]/g,"'")
+          .trim();
+}
+
+async function searchOneTrack(title, artist) {
+  const t = cleanForSearch(title);
+  const a = cleanForSearch(artist.split(/[,;]/)[0]);
+  const queries = [];
+  if (a) queries.push(`track:${t} artist:${a}`);
+  queries.push(a ? `${t} ${a}` : t);
+  for (const q of queries) {
+    const d = await spFetch(`/search?type=track&limit=5&q=${encodeURIComponent(q)}`);
+    const items = (d.tracks && d.tracks.items) || [];
+    if (items.length) {
+      const tn = t.toLowerCase();
+      const best = items.find(i => i.name.toLowerCase().startsWith(tn.slice(0,8))) || items[0];
+      return best;
+    }
+  }
+  return null;
+}
+
+async function doListSearch() {
+  const songs = parseSongLines(document.getElementById('fl-text').value);
+  if (!songs.length) { setStatus('fl-status','Paste at least one song first.','error'); return; }
+  const btn = document.getElementById('fl-search-btn');
+  btn.disabled = true;
+  flMatches = [];
+  try {
+    for (let i = 0; i < songs.length; i++) {
+      setStatus('fl-status', `Searching Spotify: ${i+1}/${songs.length}…`);
+      let hit = null;
+      try { hit = await searchOneTrack(songs[i].title, songs[i].artist); } catch(e) { console.error(e); }
+      flMatches.push({ want: songs[i], hit });
+      await new Promise(r => setTimeout(r, 80));
+    }
+    const list = document.getElementById('fl-matches');
+    list.innerHTML = '';
+    flMatches.forEach((m, i) => {
+      const row = document.createElement('div');
+      row.className = 'track-row';
+      if (m.hit) {
+        row.innerHTML = `
+          <input type="checkbox" id="fl-chk-${i}" checked style="margin-right:10px;">
+          <div class="track-info">
+            <div class="track-name">${escHtml(m.hit.name)}</div>
+            <div class="track-artist">${escHtml(m.hit.artists.map(a=>a.name).join(', '))}</div>
+          </div>
+          <span class="phase-tag" title="${escHtml(m.want.title+' / '+m.want.artist)}">${i+1}</span>`;
+      } else {
+        row.innerHTML = `
+          <span style="margin-right:10px;color:var(--danger);">✗</span>
+          <div class="track-info">
+            <div class="track-name">${escHtml(m.want.title)}</div>
+            <div class="track-artist" style="color:var(--danger);">Not found: ${escHtml(m.want.artist)}</div>
+          </div>
+          <span class="phase-tag">${i+1}</span>`;
+      }
+      list.appendChild(row);
+    });
+    const found = flMatches.filter(m => m.hit).length;
+    setStatus('fl-status', `✓ Matched ${found} of ${songs.length} songs.`, found === songs.length ? 'success' : '');
+    document.getElementById('fl-result-card').style.display = 'block';
+    document.getElementById('fl-result-card').scrollIntoView({behavior:'smooth',block:'start'});
+  } catch(e) {
+    setStatus('fl-status', e.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doListCreate() {
+  const name = document.getElementById('fl-name').value.trim() || 'My Playlist';
+  const picked = flMatches.map((m,i) => ({m,i})).filter(x => x.m.hit && document.getElementById('fl-chk-'+x.i)?.checked);
+  if (!picked.length) { setStatus('fl-create-status','Nothing selected.','error'); return; }
+  const btn = document.getElementById('fl-create-btn');
+  btn.disabled = true;
+  try {
+    setStatus('fl-create-status','Creating playlist in Spotify…');
+    const seen = new Set(); const ids = [];
+    picked.forEach(x => { if (!seen.has(x.m.hit.id)) { seen.add(x.m.hit.id); ids.push(x.m.hit.id); } });
+    const pl = await createPlaylist(S.get('spotify_user_id'), name, ids);
+
+    const list = document.getElementById('result-tracks');
+    list.innerHTML = '';
+    picked.forEach((x,n) => {
+      const row = document.createElement('div');
+      row.className = 'track-row';
+      row.innerHTML = `
+        <span class="track-num">${n+1}</span>
+        <div class="track-info">
+          <div class="track-name">${escHtml(x.m.hit.name)}</div>
+          <div class="track-artist">${escHtml(x.m.hit.artists.map(a=>a.name).join(', '))}</div>
+        </div>`;
+      list.appendChild(row);
+    });
+    const url = pl?.external_urls?.spotify || '';
+    document.getElementById('result-summary').innerHTML =
+      `"${escHtml(name)}" · ${ids.length} tracks<br>` +
+      (url ? `<a href="${url}" target="_blank" style="color:var(--spotify);font-weight:600;">Open directly in Spotify →</a>` : '');
+    showView('result');
+  } catch(e) {
+    setStatus('fl-create-status', e.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ══════════════════════════════════════════════════════
 // MISC
 // ══════════════════════════════════════════════════════
 function buildAnother() {
+  document.getElementById('fl-result-card').style.display = 'none';
   document.getElementById('ro-import-text').value = '';
   document.getElementById('ro-result-card').style.display = 'none';
   document.getElementById('import-text').value = '';
